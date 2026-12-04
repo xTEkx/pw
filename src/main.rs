@@ -29,18 +29,37 @@ fn harden() {
     }
 }
 
-fn swap_active() -> bool {
-    std::fs::read_to_string("/proc/swaps").map(|s| s.lines().count() > 1).unwrap_or(true)
+/// Есть ли swap, который пишет на диск. None — /proc/swaps не прочитать.
+fn swap_on_disk() -> Option<bool> {
+    let swaps = std::fs::read_to_string("/proc/swaps").ok()?;
+    Some(disk_swap(&swaps, |dev| std::fs::read_to_string(format!("/sys/block/{dev}/backing_dev")).ok()))
+}
+
+/// zram — сжатая RAM, на диск он пишет, только если ему задан backing_dev (writeback).
+/// Всё остальное (раздел, файл) — диск.
+fn disk_swap(swaps: &str, backing_dev: impl Fn(&str) -> Option<String>) -> bool {
+    swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next()).any(|name| {
+        let dev = name.strip_prefix("/dev/block/").or_else(|| name.strip_prefix("/dev/"));
+        match dev.filter(|d| d.starts_with("zram")) {
+            Some(zram) => backing_dev(zram).is_some_and(|b| b.trim() != "none"),
+            None => true,
+        }
+    })
 }
 
 /// Закрепить память в RAM, чтобы секреты не ушли в swap.
 pub fn lock_memory() {
     let r = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) };
-    if r != 0 && swap_active() {
+    if r == 0 {
+        return;
+    }
+    let err = std::io::Error::last_os_error();
+    // В Android (Termux) mlock приложению не дают никогда (лимит 64 KiB), так что там
+    // предупреждаем, только если точно видим swap на диске. В Linux — и когда не знаем.
+    if swap_on_disk().unwrap_or(!cfg!(target_os = "android")) {
         eprintln!(
-            "pw: внимание: не удалось закрепить память (mlock: {}), а swap включён — \
-             секреты могут попасть в swap",
-            std::io::Error::last_os_error()
+            "pw: внимание: не удалось закрепить память (mlock: {err}), а swap на диске \
+             включён — секреты могут попасть в swap"
         );
     }
 }
@@ -201,6 +220,23 @@ mod tests {
         let mut v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let r = take_file_option(&mut v);
         (r, v)
+    }
+
+    #[test]
+    fn swap_kinds() {
+        const HDR: &str = "Filename\tType\tSize\tUsed\tPriority\n";
+        let no_backing = |_: &str| None;
+        assert!(!disk_swap(HDR, no_backing));
+        // Android: zram без writeback — это RAM
+        assert!(!disk_swap(&format!("{HDR}/dev/block/zram0 partition 2097148 0 32758\n"), no_backing));
+        assert!(!disk_swap(&format!("{HDR}/dev/zram0 partition 8388604 0 100\n"), |_| Some("none\n".into())));
+        // zram с writeback на раздел/файл
+        assert!(disk_swap(&format!("{HDR}/dev/block/zram0 partition 1 0 1\n"), |d| {
+            assert_eq!(d, "zram0");
+            Some("/dev/block/sda20\n".into())
+        }));
+        assert!(disk_swap(&format!("{HDR}/dev/loop1 partition 10485756 2621812 -1\n"), no_backing));
+        assert!(disk_swap(&format!("{HDR}/swapfile file 1 0 -2\n"), no_backing));
     }
 
     #[test]
